@@ -1,15 +1,17 @@
 from datetime import datetime, date, timedelta
 from dateutil import rrule
 from dateutil.relativedelta import relativedelta
-
-import pytz
-from django.utils import timezone
+import pendulum
+import datetime as dt
+#import pytz
 from django.test import TestCase, override_settings
-from django.utils.timezone import get_default_timezone, make_aware
+#from django.utils.timezone import get_default_timezone, make_aware
+from django.utils import timezone
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from eventtools.models import REPEAT_MAX
 
+from tzEvent.event import Event
 from .models import MyEvent, MyOccurrence
 
 
@@ -112,10 +114,10 @@ class EventToolsTestCase(TestCase):
 
         # using tz-aware datetime() arguments, if appropriate
         if settings.USE_TZ:
-            tz = get_default_timezone()
+            tz = timezone.get_default_timezone()
             dates = list(occ.all_occurrences(
-                from_date=datetime(2015, 12, 25, 6, 0, 0, 0, tz),
-                to_date=datetime(2015, 12, 25, 23, 0, 0, 0, tz), ))
+                from_date=datetime(2015, 12, 25, 6, 0, 0, 0, tzinfo=tz),
+                to_date=datetime(2015, 12, 25, 23, 0, 0, 0, tzinfo=tz), ))
             self.assertEqual(len(dates), 1)
 
         # date range intersecting with occurrence time
@@ -159,8 +161,11 @@ class EventToolsTestCase(TestCase):
 
         occ = self.future.get_related_occurrences().get() \
                   .next_occurrence(from_date=self.today)
-        self.assertEqual(occ[0].timetuple()[:5],
-                         datetime(2016, 1, 1, 7, 0).timetuple()[:5])
+        expected = timezone.make_aware(datetime(2016, 1, 1, 7, 0), timezone.get_current_timezone())
+        self.assertEqual(
+        timezone.localtime(occ[0], timezone.get_current_timezone()).timetuple()[:5],
+            expected.timetuple()[:5]
+        )
 
         # and for repeating
         occ = self.daily.get_related_occurrences().get() \
@@ -445,25 +450,25 @@ class EventToolsTestCase(TestCase):
         # Check that event start times are consistent across daylight saving
         # changes - on an EST5EDT system, daylight saving ends on 5/11/2016
         event = MyEvent.objects.create(title='Test')
-        start = make_aware(datetime(2016, 11, 5, 10, 0))
+        start = timezone.make_aware(datetime(2016, 11, 5, 10, 0))
         MyOccurrence.objects.create(event=event, start=start,
                                   repeat="RRULE:FREQ=WEEKLY")
 
         occs = list(event.all_occurrences(from_date=start, limit=2))
         self.assertEqual(occs[0][0], start)
-        self.assertEqual(occs[1][0], make_aware(datetime(2016, 11, 12, 10, 0)))
+        self.assertEqual(occs[1][0], timezone.make_aware(datetime(2016, 11, 12, 10, 0)))
 
     @override_settings(USE_TZ=True, TIME_ZONE='Pacific/Auckland')
     def test_dst_boundary_nz(self):
         # NZ DST commences on 25/9/2016
         event = MyEvent.objects.create(title='Test')
-        start = make_aware(datetime(2016, 9, 20, 10, 0))
+        start = timezone.make_aware(datetime(2016, 9, 20, 10, 0))
         MyOccurrence.objects.create(event=event, start=start,
                                   repeat="RRULE:FREQ=WEEKLY")
 
         occs = list(event.all_occurrences(from_date=start.date(), limit=2))
         self.assertEqual(occs[0][0], start)
-        self.assertEqual(occs[1][0], make_aware(datetime(2016, 9, 27, 10, 0)))
+        self.assertEqual(occs[1][0], timezone.make_aware(datetime(2016, 9, 27, 10, 0)))
 
     def test_sort_by_next(self):
         qs = MyEvent.objects.filter(pk__in=[self.christmas.pk, self.weekends.pk])
@@ -479,17 +484,165 @@ class EventToolsTestCase(TestCase):
     def test_sg_timezone(self):
         sg_tz = timezone.get_current_timezone()
         occ = MyOccurrence(
-            start=sg_tz.localize(datetime(2017, 12, 24, 1)),
-            repeat='FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;INTERVAL=1')
-
+            start=timezone.make_aware(datetime(2017, 12, 24, 1), sg_tz),
+            repeat='RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;INTERVAL=1'
+        )
         next_occ = occ.next_occurrence(
-            from_date=datetime(2017, 12, 26, 22, 49, tzinfo=pytz.utc))
-        self.assertEqual(
-            next_occ[0].timetuple()[:5],
-            (2017, 12, 28, 1, 0))
-
+            from_date=datetime(2017, 12, 26, 22, 49, tzinfo=timezone.UTC))
+        self.assertEqual(next_occ[0].timetuple()[:5], (2017, 12, 28, 1, 0))
         next_occ = occ.next_occurrence(
-            from_date=datetime(2017, 12, 26, 12, 49, tzinfo=pytz.utc))
-        self.assertEqual(
-            next_occ[0].timetuple()[:5],
-            (2017, 12, 27, 1, 0))
+            from_date=datetime(2017, 12, 26, 12, 49, tzinfo=timezone.UTC))
+        self.assertEqual(next_occ[0].timetuple()[:5], (2017, 12, 27, 1, 0))
+
+    @override_settings(USE_TZ=True, TIME_ZONE="Asia/Singapore")
+    def test_sg_timezone_wrapped_outputs(self):
+        sg_tz = timezone.get_current_timezone()
+
+        occ = MyOccurrence(
+            start=timezone.make_aware(datetime(2017, 12, 24, 1), sg_tz),
+            repeat="RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;INTERVAL=1",
+        )
+        # Case 1
+        start, end, occ_obj= occ.next_occurrence(
+            from_date=datetime(2017, 12, 26, 22, 49, tzinfo=timezone.UTC)
+        )
+        # start/end are wrapped Event instances
+        self.assertIsInstance(start, Event)
+        self.assertIsInstance(end, Event)
+        # timezone comes from settings fallback
+        self.assertEqual(start.timezone_name, "Asia/Singapore")
+        self.assertEqual(end.timezone_name, "Asia/Singapore")
+        # occurrence model exposes Event-wrapped views as well
+        self.assertEqual(occ_obj.start_event.timezone_name, "Asia/Singapore")
+        # original wall-clock expectation
+        self.assertEqual(start.timetuple()[:5], (2017, 12, 28, 1, 0))
+        # Case 2
+        start, end, occ_obj = occ.next_occurrence(
+            from_date=datetime(2017, 12, 26, 12, 49, tzinfo=timezone.UTC)
+        )
+        self.assertIsInstance(start, Event)
+        self.assertIsInstance(end, Event)
+        # timezone comes from settings fallback
+        self.assertEqual(start.timezone_name, "Asia/Singapore")
+        self.assertEqual(end.timezone_name, "Asia/Singapore")
+        # occurrence model exposes Event-wrapped views as well
+        self.assertEqual(occ_obj.start_event.timezone_name, "Asia/Singapore")
+        # original wall-clock expectation
+        self.assertEqual(start.timetuple()[:5], (2017, 12, 27, 1, 0))
+
+
+    @override_settings(USE_TZ=True, TIME_ZONE="UTC")
+    def test_calendar_view_can_convert_event_timezone(self):
+        def _to_py_datetime(x):
+            return dt.datetime(
+            x.year, x.month, x.day,
+            x.hour, x.minute, x.second, x.microsecond,
+            tzinfo=x.tzinfo,
+            )
+            
+        ev = MyEvent.objects.create(title="Meeting", timezone="Europe/London")
+        London = Event.create_context("Europe/London")
+        NewYork = Event.create_context("America/New_York")
+        start_london = London.datetime(2025, 6, 1, 14, 0)
+        end_london = start_london.add(hours=1)
+        occ = MyOccurrence.objects.create(
+            event=ev,
+            start=_to_py_datetime(start_london),
+            end=_to_py_datetime(end_london),
+        )
+        start, end, _ = next(occ.all_occurrences())
+        # Returned in event timezone (London)
+        self.assertEqual(start.timezone_name, "Europe/London")
+        self.assertEqual((start.year, start.month, start.day, start.hour, start.minute), (2025, 6, 1, 14, 0))
+        # Calendar converts to New York for display
+        start_ny = start.convert(NewYork)
+        end_ny = end.convert(NewYork)
+        # Same instant, different wall clock time
+        self.assertEqual(start, start_ny)
+        self.assertEqual(end, end_ny)
+        self.assertEqual(start_ny.timezone_name, "America/New_York")
+        # 14:00 London on 2025-06-01 is 09:00 in New York (DST)
+        self.assertEqual((start_ny.year, start_ny.month, start_ny.day, start_ny.hour, start_ny.minute), (2025, 6, 1, 9, 0))
+        self.assertEqual((end_ny.hour, end_ny.minute), (10, 0))
+
+    
+
+    @override_settings(USE_TZ=True)
+    def test_dst_spring_forward_london(self):
+        """
+        Europe/London DST starts 2025-03-30: 01:00 -> 02:00 (local).
+        Adding 2h across the gap should land at 03:30 local, not 02:30.
+        """
+        
+        London = Event.create_context("Europe/London")
+        start = London.datetime(2025, 3, 30, 0, 30)     # 00:30 GMT
+        later = start.add(hours=2)                      # +2h absolute
+        self.assertEqual(start.timezone_name, "Europe/London")
+        self.assertEqual(later.timezone_name, "Europe/London")
+        self.assertEqual((start.year, start.month, start.day, start.hour, start.minute), (2025, 3, 30, 0, 30))
+        # 00:30 UTC + 2h = 02:30 UTC, which is 03:30 BST after the jump
+        self.assertEqual((later.year, later.month, later.day, later.hour, later.minute), (2025, 3, 30, 3, 30))
+
+
+    @override_settings(USE_TZ=True)
+    def test_dst_fall_back_london_ambiguous_wall_time(self):
+        """
+        Europe/London DST ends 2025-10-26: 02:00 -> 01:00 (local).
+        The local wall time 01:30 occurs twice (BST then GMT). They must NOT be equal instants.
+        """
+        def _utc(y, m, d, hh=0, mm=0, ss=0):
+            return dt.datetime(y, m, d, hh, mm, ss, tzinfo=timezone.UTC)
+        
+        London = Event.create_context("Europe/London")
+        # Two different UTC instants that both display as 01:30 in London on the fall-back night.
+        # 00:30 UTC -> 01:30 BST (before fall-back)
+        a = London.from_any_datetime(_utc(2025, 10, 26, 0, 30))
+        # 01:30 UTC -> 01:30 GMT (after fall-back)
+        b = London.from_any_datetime(_utc(2025, 10, 26, 1, 30))
+        # Same wall clock in London...
+        self.assertEqual((a.year, a.month, a.day, a.hour, a.minute), (2025, 10, 26, 1, 30))
+        self.assertEqual((b.year, b.month, b.day, b.hour, b.minute), (2025, 10, 26, 1, 30))
+        # ...but different instants (timestamps differ)
+        self.assertNotEqual(a.timestamp(), b.timestamp())
+
+
+    @override_settings(USE_TZ=True)
+    def test_dst_spring_forward_new_york(self):
+        """
+        America/New_York DST starts 2025-03-09: 02:00 -> 03:00 (local).
+        Adding 2h across the gap should land at 04:30 local, not 03:30.
+        """
+        NewYork = Event.create_context("America/New_York")
+
+        start = NewYork.datetime(2025, 3, 9, 0, 30)
+        later = start.add(hours=2)
+
+        self.assertEqual(start.timezone_name, "America/New_York")
+        self.assertEqual(later.timezone_name, "America/New_York")
+        self.assertEqual((start.year, start.month, start.day, start.hour, start.minute), (2025, 3, 9, 0, 30))
+        # 2:00 -> 3:00 gap means +2h absolute advances wall clock by 3 hours across that window
+        self.assertEqual((later.year, later.month, later.day, later.hour, later.minute), (2025, 3, 9, 3, 30))
+
+
+    @override_settings(USE_TZ=True)
+    def test_dst_fall_back_new_york_ambiguous_wall_time(self):
+        """
+        America/New_York DST ends 2025-11-02: 02:00 -> 01:00 (local).
+        The local wall time 01:30 occurs twice (EDT then EST). They must NOT be equal instants.
+        """
+        def _utc(y, m, d, hh=0, mm=0, ss=0):
+            return dt.datetime(y, m, d, hh, mm, ss, tzinfo=timezone.UTC)
+
+        NewYork = Event.create_context("America/New_York")
+
+        # Two different UTC instants that both display as 01:30 in New York on the fall-back night.
+        # 05:30 UTC -> 01:30 EDT (before fall-back)
+        a = NewYork.from_any_datetime(_utc(2025, 11, 2, 5, 30))
+        # 06:30 UTC -> 01:30 EST (after fall-back)
+        b = NewYork.from_any_datetime(_utc(2025, 11, 2, 6, 30))
+
+        self.assertEqual((a.year, a.month, a.day, a.hour, a.minute), (2025, 11, 2, 1, 30))
+        self.assertEqual((b.year, b.month, b.day, b.hour, b.minute), (2025, 11, 2, 1, 30))
+
+        #self.assertNotEqual(a, b)
+        self.assertNotEqual(a.timestamp(), b.timestamp())

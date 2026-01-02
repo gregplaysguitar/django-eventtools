@@ -2,17 +2,19 @@
 
 from dateutil import rrule
 from datetime import date, datetime, timedelta
-
+#import datetime as dt
 from django.conf import settings
 from django.db import models
 from django.db.models import Q, Case, When, Value
 from django.core.exceptions import ValidationError
 
-from django.utils.timezone import make_aware, is_naive, make_naive, is_aware
+#from django.utils.timezone import make_aware, is_naive, make_naive, is_aware
+from django.utils import timezone
+
 from django.utils.translation import gettext_lazy as _
 
 from six import python_2_unicode_compatible
-
+from .tz_context import event_context_for
 
 # set EVENTTOOLS_REPEAT_CHOICES = None to make this a plain textfield
 REPEAT_CHOICES = getattr(settings, 'EVENTTOOLS_REPEAT_CHOICES', (
@@ -35,25 +37,38 @@ def first_item(gen):
         return None
 
 
+# def default_aware(dt):
+#     """Convert a naive datetime argument to a tz-aware datetime, if tz support
+#        is enabled. """
+
+#     if settings.USE_TZ and is_naive(dt):
+#         return make_aware(dt)
+
+#     # if timezone support disabled, assume only naive datetimes are used
+#     return dt
 def default_aware(dt):
     """Convert a naive datetime argument to a tz-aware datetime, if tz support
        is enabled. """
-
-    if settings.USE_TZ and is_naive(dt):
-        return make_aware(dt)
-
-    # if timezone support disabled, assume only naive datetimes are used
+    if settings.USE_TZ and timezone.is_naive(dt):
+        # Use the current (or default) Django timezone, which is ZoneInfo in modern Django
+        return timezone.make_aware(dt, timezone.get_current_timezone())
     return dt
 
+# def default_naive(dt):
+#     """Convert an aware datetime argument to naive, if tz support
+#        is enabled. """
 
+#     if settings.USE_TZ and is_aware(dt):
+#         return make_naive(dt)
+
+#     # if timezone support disabled, assume only naive datetimes are used
+#     return dt
 def default_naive(dt):
     """Convert an aware datetime argument to naive, if tz support
        is enabled. """
-
-    if settings.USE_TZ and is_aware(dt):
-        return make_naive(dt)
-
-    # if timezone support disabled, assume only naive datetimes are used
+    if settings.USE_TZ and timezone.is_aware(dt):
+        # Explicit tz avoids pytz/zoneinfo weirdness and Django version differences
+        return timezone.make_naive(dt, timezone.get_current_timezone())
     return dt
 
 
@@ -240,8 +255,19 @@ class EventManager(models.Manager.from_queryset(EventQuerySet)):
 
 class BaseEvent(BaseModel):
     """Abstract model providing occurrence-related methods for events.
-
        Subclasses should have a related BaseOccurrence subclass. """
+       
+    timezone = models.CharField(
+        max_length=64,
+        default=settings.TIME_ZONE,   # ← DEFAULT FROM DJANGO SETTINGS
+    )   
+
+    @property
+    def EventTz(self):
+        """
+        Returns the Event context class bound to this event's timezone.
+        """
+        return event_context_for(self.timezone)
 
     objects = EventManager()
 
@@ -370,7 +396,61 @@ class BaseOccurrence(BaseModel):
             raise ValidationError(msg)
 
     objects = OccurrenceManager()
+    
+    # -------------------- Event context plumbing --------------------
 
+    def _get_event(self):
+    # Fast path: most subclasses have FK named 'event'
+        if hasattr(self, "event_id"):
+            if self.event_id is None:
+                return None
+            try:
+                return self.event
+            except Exception:
+                return None
+
+        # Generic fallback: scan any FK to BaseEvent
+        for f in self._meta.fields:
+            if isinstance(f, models.ForeignKey) and issubclass(f.related_model, BaseEvent):
+                fk_id = getattr(self, f"{f.name}_id", None)
+                if fk_id is None:
+                    return None
+                try:
+                    return getattr(self, f.name)
+                except Exception:
+                    return None
+        return None
+
+    def _event_ctx(self):
+        """
+        Return the Event context class for this occurrence's event timezone.
+        Falls back to settings.TIME_ZONE if no related event is found.
+        """
+        ev = self._get_event()
+        if ev is not None:
+            return ev.EventTz
+        return event_context_for(settings.TIME_ZONE)
+    
+    @property
+    def start_event(self):
+        """
+        Start as an Event context DateTime (wrapped to the event/settings timezone).
+        """
+        if not self.start:
+            return None
+        return self._event_ctx().from_any_datetime(self.start)
+
+    @property
+    def end_event(self):
+        """
+        End as an Event context DateTime (wrapped). If end is missing, returns None.
+        """
+        if not self.end:
+            return None
+        return self._event_ctx().from_any_datetime(self.end)
+    
+ # -------------------- occurrence generation --------------------
+ 
     def all_occurrences(self, from_date=None, to_date=None, limit=REPEAT_MAX):
         """Return a generator yielding a (start, end) tuple for all dates
            for this occurrence, taking repetition into account. """
@@ -381,11 +461,14 @@ class BaseOccurrence(BaseModel):
         from_date = from_date and as_datetime(from_date)
         to_date = to_date and as_datetime(to_date, True)
 
+        ctx = self._event_ctx() # New event bits
+        wrap = lambda dt: ctx.from_any_datetime(dt) if dt else None
+        
         if not self.repeat:
             if (not from_date or self.start >= from_date or
                 (self.end and self.end >= from_date)) and \
                (not to_date or self.start <= to_date):
-                yield (self.start, self.end, self.occurrence_data)
+                yield (wrap(self.start), wrap(self.end), self.occurrence_data)
         else:
             delta = (self.end - self.start) if self.end else timedelta(0)
             repeater = self.get_repeater()
@@ -418,11 +501,11 @@ class BaseOccurrence(BaseModel):
 
                 # make naive results aware
                 occ_start = default_aware(occ_start)
-                yield (occ_start, occ_start + delta, self.occurrence_data)
+                occ_end = occ_start + delta  # <-- stdlib datetime + timedelta
+                yield (wrap(occ_start), wrap(occ_end), self.occurrence_data)
 
     def get_repeater(self):
         """Get rruleset instance representing this occurrence's repetitions.
-
         Subclasses may override this method for custom repeat behaviour.
         """
 
